@@ -1,0 +1,24 @@
+function renderStaffReadOnlyPreview() {
+    global $customer_data, $is_read_only_view;
+    if (!$is_read_only_view) return;
+    echo '<div class=\"staff-readonly-preview\" style=\"margin:20px 0;padding:20px;background:#f0f4ff;border-radius:8px;border:1px solid #d0d8ff;\">';
+    echo '<div style=\"font-weight:700;margin-bottom:15px;font-size:16px;\">Staff Registration Preview</div>';
+    echo '<div style=\"display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px;\">';
+    
+    $fullName = trim(($customer_data['first_name'] ?? '') . ' ' . ($customer_data['last_name'] ?? ''));
+    $email = $customer_data['email'] ?? '';
+    $company = $customer_data['company_name'] ?? '';
+    $role = $customer_data['interested_in'] ?? '';
+    $mobile = $customer_data['mobile'] ?? '';
+    
+    $fields = ['Full Name' => $fullName, 'Email' => $email, 'Mobile' => $mobile, 'Company' => $company, 'Role' => $role];
+    foreach ($fields as $label => $value) {
+        if (!empty($value)) {
+            echo '<div style=\"background:#fff;padding:12px;border-radius:8px;border:1px solid #e0e8ff;\">';
+            echo '<div style=\"font-size:11px;color:#666;font-weight:700;text-transform:uppercase;margin-bottom:4px;letter-spacing:0.05em;\">' . htmlspecialchars($label) . '</div>';
+            echo '<div style=\"font-size:14px;font-weight:500;color:#111;\">' . htmlspecialchars($value) . '</div>';
+            echo '</div>';
+        }
+    }
+    echo '</div></div>';
+}

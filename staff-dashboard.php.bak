@@ -1,0 +1,2411 @@
+<?php
+/**
+ * CRM Staff Dashboard - Simplified with Google Sheets iframe embed
+ * Lead management with AJAX interactions, integrated Google Sheets display
+ * For: B2B Growth Expo CRM (Local Testing)
+ */
+
+session_start();
+
+require_once 'config.php';
+require_once 'db.php';
+
+// ==================== SECURITY LAYER - STRICT ROLE ENFORCEMENT ====================
+$user_role = null;
+if (isset($_SESSION['user_role'])) {
+    $user_role = $_SESSION['user_role'];
+} elseif (isset($_SESSION['role'])) {
+    $user_role = $_SESSION['role'];
+}
+
+if (!isset($_SESSION['user_id']) || $user_role === null) {
+    header('Location: index.php');
+    exit;
+}
+
+if ($user_role !== 'Staff' && $user_role !== 'staff') {
+    header('Location: index.php');
+    exit;
+}
+
+$current_user = $_SESSION['username'] ?? 'Staff';
+$current_user_id = $_SESSION['user_id'] ?? null;
+
+// Google Sheets API configuration
+if (!defined('GOOGLE_API_KEY') || empty(GOOGLE_API_KEY)) {
+    define('GOOGLE_API_KEY', 'REMOVED_SEE_ARCHIVE_KEEP');
+}
+if (!defined('GOOGLE_SHEET_ID') || empty(GOOGLE_SHEET_ID)) {
+    define('GOOGLE_SHEET_ID', '1bOf7qjs9e6q6A7LR-orX3_X6CFRXUGhUq4Jag9RifjI');
+}
+
+// Active tabs for live sheet KPI counts and compact sheet stats
+if (!defined('GOOGLE_SHEET_STATS_TABS')) {
+    define('GOOGLE_SHEET_STATS_TABS', json_encode([
+        'exhibitors',
+        'speakers',
+        'sponsors',
+        'investor_pitch',
+        'partners_suppliers'
+    ]));
+}
+
+function getGoogleApiKey() {
+    if (defined('GOOGLE_API_KEY') && !empty(GOOGLE_API_KEY)) {
+        return GOOGLE_API_KEY;
+    }
+    return 'REMOVED_SEE_ARCHIVE_KEEP';
+}
+
+function getGoogleSheetId() {
+    if (defined('GOOGLE_SHEET_ID') && !empty(GOOGLE_SHEET_ID)) {
+        return GOOGLE_SHEET_ID;
+    }
+    return '1bOf7qjs9e6q6A7LR-orX3_X6CFRXUGhUq4Jag9RifjI';
+}
+
+function getSheetSpreadsheetId(string $tabKey) {
+    $sheetTabs = json_decode(GOOGLE_SHEET_TABS, true);
+    if (isset($sheetTabs[$tabKey]['spreadsheet_id']) && !empty($sheetTabs[$tabKey]['spreadsheet_id'])) {
+        return $sheetTabs[$tabKey]['spreadsheet_id'];
+    }
+    return getGoogleSheetId();
+}
+
+if (!defined('GOOGLE_OAUTH_CLIENT_ID') || empty(GOOGLE_OAUTH_CLIENT_ID)) {
+    define('GOOGLE_OAUTH_CLIENT_ID', '908713291848-et362bc0qdh03u2uo92sef1jjvp5e6cb.apps.googleusercontent.com');
+}
+
+// Define all sheet tabs with their GIDs and labels
+// Format: 'unique_key' => ['gid' => 'SHEET_GID', 'label' => 'Display Name']
+if (!defined('GOOGLE_SHEET_TABS')) {
+    define('GOOGLE_SHEET_TABS', json_encode([
+        'information' => ['gid' => '2122225594', 'label' => '📋 Information'],
+        'visitors' => ['gid' => '679290324', 'label' => '👥 Visitors'],
+        'past_exhibitors' => ['gid' => '111547763', 'label' => '🏢 Past Exhibitors'],
+        'sales_exhibitors' => [
+            'spreadsheet_id' => '1bOf7qjs9e6q6A7LR-orX3_X6CFRXUGhUq4Jag9RifjI',
+            'gid' => '1888566132',
+            'label' => '🏢 Exhibitors'
+        ],
+        'sales_speakers' => [
+            'spreadsheet_id' => '1bOf7qjs9e6q6A7LR-orX3_X6CFRXUGhUq4Jag9RifjI',
+            'gid' => '2033528385',
+            'label' => '🎤 Speakers'
+        ],
+        'exhibitors' => [
+            'spreadsheet_id' => '1qp9pxkLUrFG3A2iRRZfgsWA6sPiHaBQ5_UjbOv-Tqn0',
+            'gid' => '599306551',
+            'label' => 'Onboarded Exhibitors'
+        ],
+        'speakers' => [
+            'spreadsheet_id' => '1Omd45Y8coiaTmnRWJPejbUl9uvAXRIYFP6B8-32HXyk',
+            'gid' => '115804005',
+            'label' => 'Onboarded Speakers'
+        ],
+        'speaker_execution' => [
+            'spreadsheet_id' => '1gz8WfRzn7PT4Se0lLZcfd6SbvW_dC8ga1B0Cft9Bebc',
+            'gid' => '116010495',
+            'label' => '🎬 Speaker Execution'
+        ],
+        'speakers_registration' => ['gid' => '1485363003', 'label' => '📝 Speakers Registration Form'],
+        'investor_pitch' => ['gid' => '1714922107', 'label' => '💼 Investor Pitch'],
+        'sponsors' => ['gid' => '1757949858', 'label' => '🤝 Sponsors'],
+        'award_nomination' => ['gid' => '1811704950', 'label' => '🏆 Award Nomination'],
+        'partners_suppliers' => ['gid' => '1472103691', 'label' => '🔧 Partner and Suppliers'],
+        'email_marketing' => ['gid' => '412062788', 'label' => '📧 Email Marketing'],
+        'competitor_exhibitor' => ['gid' => '1258173257', 'label' => '🎯 Competitor Exhibitor']
+    ]));
+}
+
+// Handle AJAX requests
+if (isAJAX() && isset($_POST['action'])) {
+    handleAJAXRequest($_POST['action']);
+}
+
+// ==================== GOOGLE SHEETS STATS (AJAX) ====================
+function rowMatchesShowFilter(array $rowValues, string $showFilter): bool {
+    if ($showFilter === '') {
+        return true;
+    }
+
+    $normalizedFilter = mb_strtolower(trim($showFilter));
+    foreach ($rowValues as $cell) {
+        $value = trim(mb_strtolower($cell['formattedValue'] ?? ''));
+        if ($value === $normalizedFilter) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function fetch_sheet_stats_ajax($tabKey) {
+    header('Content-Type: application/json');
+
+    $showFilter = trim($_POST['show_filter'] ?? '');
+    if ($showFilter === 'All Shows') {
+        $showFilter = '';
+    }
+
+    $apiKey = getGoogleApiKey();
+    if (empty($apiKey)) {
+        echo json_encode(['status'=>'error','message'=>'Google API key not configured.']);
+        exit;
+    }
+
+    $sheetTabs = json_decode(GOOGLE_SHEET_TABS, true);
+
+    if (!isset($sheetTabs[$tabKey])) {
+        echo json_encode(['status'=>'error','message'=>'Unknown sheet tab.']);
+        exit;
+    }
+
+    $gid = $sheetTabs[$tabKey]['gid'] ?? null;
+    $spreadsheetId = getSheetSpreadsheetId($tabKey);
+
+    if (empty($gid) || empty($spreadsheetId)) {
+        echo json_encode(['status'=>'error','message'=>'Sheet configuration missing.']);
+        exit;
+    }
+
+    // 1) Get sheet titles and properties to map gid -> title
+    $metaUrl = "https://sheets.googleapis.com/v4/spreadsheets/{$spreadsheetId}?fields=sheets(properties(sheetId,title))&key={$apiKey}";
+    $meta = fetch_google_sheet_api($metaUrl);
+    if (empty($meta['sheets'])) {
+        echo json_encode(['status'=>'error','message'=>'Failed to fetch sheet metadata.']);
+        exit;
+    }
+    $sheetTitle = null;
+    foreach ($meta['sheets'] as $s) {
+        if (isset($s['properties']['sheetId']) && (string)$s['properties']['sheetId'] === (string)intval($gid)) {
+            $sheetTitle = $s['properties']['title'];
+            break;
+        }
+    }
+
+    if (!$sheetTitle) {
+        echo json_encode(['status'=>'error','message'=>'Unable to locate sheet title for gid.']);
+        exit;
+    }
+
+    // 2) Fetch grid data for that sheet including cell background colors
+    $range = rawurlencode($sheetTitle);
+    $dataUrl = "https://sheets.googleapis.com/v4/spreadsheets/{$spreadsheetId}?ranges={$range}&includeGridData=true&fields=sheets(data(rowData(values(userEnteredFormat/backgroundColor,formattedValue))))&key={$apiKey}";
+    $data = fetch_google_sheet_api($dataUrl);
+    if (empty($data['sheets'][0]['data'][0]['rowData'])) {
+        echo json_encode(['status'=>'error','message'=>'Failed to fetch sheet grid data.']);
+        exit;
+    }
+    $rowData = $data['sheets'][0]['data'][0]['rowData'] ?? [];
+
+    // Color targets (normalized 0-1 RGB)
+    $targets = [
+        'yellow' => [1.0, 242/255, 204/255], // #fff2cc
+        'light_green' => [217/255, 234/255, 211/255], // #d9ead3
+        'dark_green' => [147/255, 196/255, 125/255], // #93c47d
+    ];
+
+    $total = 0;
+    $counts = ['yellow'=>0,'light_green'=>0,'dark_green'=>0];
+
+    // Skip header row if present: heuristic - first row often contains strings like column names.
+    // We'll skip the very first row to avoid counting header.
+    for ($i = 1; $i < count($rowData); $i++) {
+        $row = $rowData[$i];
+        $values = $row['values'] ?? [];
+        if (empty($values)) continue;
+
+        if (!rowMatchesShowFilter($values, $showFilter)) {
+            continue;
+        }
+
+        $first = $values[0] ?? [];
+        $formatted = trim($first['formattedValue'] ?? '');
+        if ($formatted === '') continue; // ignore blank rows
+
+        $total++;
+
+        $bg = $first['userEnteredFormat']['backgroundColor'] ?? null;
+        if ($bg) {
+            $r = $bg['red'] ?? 0;
+            $g = $bg['green'] ?? 0;
+            $b = $bg['blue'] ?? 0;
+            // find nearest target
+            $best = null; $bestDist = 999;
+            foreach ($targets as $name => $rgb) {
+                $dr = $r - $rgb[0]; $dg = $g - $rgb[1]; $db = $b - $rgb[2];
+                $dist = $dr*$dr + $dg*$dg + $db*$db;
+                if ($dist < $bestDist) { $bestDist = $dist; $best = $name; }
+            }
+            // a loose threshold so only strong matches are counted
+            if ($bestDist < 0.25) {
+                $counts[$best]++;
+            }
+        }
+    }
+
+    $confirmed = $counts['dark_green'];
+    $meetings = $counts['yellow'];
+    $happy = $counts['light_green'];
+
+    $progress = $total > 0 ? round(($confirmed / $total) * 100, 1) : 0;
+
+    echo json_encode([
+        'status'=>'success',
+        'data' => [
+            'total' => $total,
+            'meetings' => $meetings,
+            'happy' => $happy,
+            'confirmed' => $confirmed,
+            'progress' => $progress
+        ]
+    ]);
+    exit;
+}
+
+/**
+ * Fetch distinct values from the header column labelled 'show' (case-insensitive)
+ * Returns JSON { status: 'success', shows: [ ... ] }
+ */
+function fetch_sheet_shows_ajax($tabKey) {
+    header('Content-Type: application/json');
+
+    $apiKey = getGoogleApiKey();
+    if (empty($apiKey)) {
+        echo json_encode(['status'=>'error','message'=>'Google API key not configured.']);
+        exit;
+    }
+
+    $sheetTabs = json_decode(GOOGLE_SHEET_TABS, true);
+    if (!isset($sheetTabs[$tabKey])) {
+        echo json_encode(['status'=>'error','message'=>'Unknown sheet tab.']);
+        exit;
+    }
+
+    $gid = $sheetTabs[$tabKey]['gid'] ?? null;
+    $spreadsheetId = getSheetSpreadsheetId($tabKey);
+    if (empty($gid) || empty($spreadsheetId)) {
+        echo json_encode(['status'=>'error','message'=>'Sheet configuration missing.']);
+        exit;
+    }
+
+    // Fetch the sheet grid data but only need header + a sample of rows
+    $metaUrl = "https://sheets.googleapis.com/v4/spreadsheets/{$spreadsheetId}?fields=sheets(properties(sheetId,title))&key={$apiKey}";
+    $meta = fetch_google_sheet_api($metaUrl);
+    if (empty($meta['sheets'])) {
+        echo json_encode(['status'=>'error','message'=>'Failed to fetch sheet metadata.']);
+        exit;
+    }
+
+    $sheetTitle = null;
+    foreach ($meta['sheets'] as $s) {
+        if (isset($s['properties']['sheetId']) && (string)$s['properties']['sheetId'] === (string)intval($gid)) {
+            $sheetTitle = $s['properties']['title'];
+            break;
+        }
+    }
+    if (!$sheetTitle) {
+        echo json_encode(['status'=>'error','message'=>'Unable to locate sheet title for gid.']);
+        exit;
+    }
+
+    $range = rawurlencode($sheetTitle);
+    $dataUrl = "https://sheets.googleapis.com/v4/spreadsheets/{$spreadsheetId}?ranges={$range}&includeGridData=true&fields=sheets(data(rowData(values/formattedValue)))&key={$apiKey}";
+    $data = fetch_google_sheet_api($dataUrl);
+    if (empty($data['sheets'][0]['data'][0]['rowData'])) {
+        echo json_encode(['status'=>'success','shows'=>[]]);
+        exit;
+    }
+
+    $rowData = $data['sheets'][0]['data'][0]['rowData'];
+    // find header row (row 0) and locate the column index named 'show' (case-insensitive)
+    $headerRow = $rowData[0]['values'] ?? [];
+    $showColIndex = null;
+    foreach ($headerRow as $idx => $cell) {
+        $val = trim(mb_strtolower($cell['formattedValue'] ?? ''));
+        if ($val === 'show' || $val === 'show header' || strpos($val, 'show') !== false) {
+            $showColIndex = $idx;
+            break;
+        }
+    }
+
+    $shows = [];
+    if ($showColIndex !== null) {
+        // iterate rows and collect distinct values from that column
+        for ($r = 1; $r < count($rowData); $r++) {
+            $values = $rowData[$r]['values'] ?? [];
+            $cell = $values[$showColIndex] ?? null;
+            $text = trim($cell['formattedValue'] ?? '');
+            if ($text === '') continue;
+            $shows[$text] = true;
+        }
+    }
+
+    $list = array_values(array_keys($shows));
+    sort($list, SORT_NATURAL | SORT_FLAG_CASE);
+
+    echo json_encode(['status'=>'success','shows'=>$list]);
+    exit;
+}
+
+function fetch_google_sheet_api(string $url) {
+    $ch = curl_init();
+    curl_setopt($ch, CURLOPT_URL, $url);
+    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+    curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
+    curl_setopt($ch, CURLOPT_TIMEOUT, 15);
+    curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
+    $response = curl_exec($ch);
+    $error = curl_error($ch);
+    $status = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+
+    if ($response === false || $status < 200 || $status >= 300) {
+        return null;
+    }
+
+    return json_decode($response, true);
+}
+
+function getSheetTitleByGid(array $sheetMeta, $gid) {
+    foreach ($sheetMeta as $sheet) {
+        $properties = $sheet['properties'] ?? [];
+        if (isset($properties['sheetId']) && (string)$properties['sheetId'] === (string)$gid) {
+            return $properties['title'] ?? null;
+        }
+    }
+    return null;
+}
+
+function countSheetTabColors($sheetTitle, string $spreadsheetId = null) {
+    $apiKey = getGoogleApiKey();
+    if (empty($spreadsheetId)) {
+        $spreadsheetId = getGoogleSheetId();
+    }
+    $range = rawurlencode($sheetTitle);
+    $url = "https://sheets.googleapis.com/v4/spreadsheets/{$spreadsheetId}?ranges={$range}&includeGridData=true&fields=sheets(data(rowData(values(userEnteredFormat/backgroundColor,formattedValue))))&key={$apiKey}";
+    $data = fetch_google_sheet_api($url);
+    if (empty($data['sheets'][0]['data'][0]['rowData'])) {
+        return ['total' => 0, 'meetings' => 0, 'happy' => 0, 'confirmed' => 0];
+    }
+
+    $targets = [
+        'yellow' => [1.0, 242/255, 204/255],
+        'light_green' => [217/255, 234/255, 211/255],
+        'dark_green' => [147/255, 196/255, 125/255],
+    ];
+
+    $counts = ['total' => 0, 'meetings' => 0, 'happy' => 0, 'confirmed' => 0];
+    $rowData = $data['sheets'][0]['data'][0]['rowData'];
+
+    for ($rowIndex = 1; $rowIndex < count($rowData); $rowIndex++) {
+        $row = $rowData[$rowIndex];
+        $values = $row['values'] ?? [];
+        if (empty($values)) {
+            continue;
+        }
+        $first = $values[0] ?? [];
+        $formatted = trim($first['formattedValue'] ?? '');
+        if ($formatted === '') {
+            continue;
+        }
+
+        $counts['total']++;
+        $bg = $first['userEnteredFormat']['backgroundColor'] ?? null;
+        if (!$bg) {
+            continue;
+        }
+
+        $r = $bg['red'] ?? 0;
+        $g = $bg['green'] ?? 0;
+        $b = $bg['blue'] ?? 0;
+        $best = null;
+        $bestDist = 999;
+        foreach ($targets as $name => $rgb) {
+            $dr = $r - $rgb[0];
+            $dg = $g - $rgb[1];
+            $db = $b - $rgb[2];
+            $dist = $dr * $dr + $dg * $dg + $db * $db;
+            if ($dist < $bestDist) {
+                $bestDist = $dist;
+                $best = $name;
+            }
+        }
+
+        if ($bestDist < 0.25) {
+            if ($best === 'yellow') {
+                $counts['meetings']++;
+            } elseif ($best === 'light_green') {
+                $counts['happy']++;
+            } elseif ($best === 'dark_green') {
+                $counts['confirmed']++;
+            }
+        }
+    }
+
+    return $counts;
+}
+
+function calculateLiveSheetCounts() {
+    $sheetTabs = json_decode(GOOGLE_SHEET_TABS, true);
+    $activeTabs = json_decode(GOOGLE_SHEET_STATS_TABS, true);
+    $apiKey = getGoogleApiKey();
+
+    $counts = ['total' => 0, 'meetings' => 0, 'happy' => 0, 'confirmed' => 0];
+    foreach ($activeTabs as $tabKey) {
+        if (empty($sheetTabs[$tabKey])) {
+            continue;
+        }
+        $gid = $sheetTabs[$tabKey]['gid'];
+        $spreadsheetId = getSheetSpreadsheetId($tabKey);
+        $metaUrl = "https://sheets.googleapis.com/v4/spreadsheets/" . $spreadsheetId . "?fields=sheets(properties(sheetId,title))&key=" . $apiKey;
+        $meta = fetch_google_sheet_api($metaUrl);
+        if (empty($meta['sheets'])) {
+            continue;
+        }
+        $sheetTitle = getSheetTitleByGid($meta['sheets'], $gid);
+        if (!$sheetTitle) {
+            continue;
+        }
+        $tabCounts = countSheetTabColors($sheetTitle, $spreadsheetId);
+        $counts['total'] += $tabCounts['total'];
+        $counts['meetings'] += $tabCounts['meetings'];
+        $counts['happy'] += $tabCounts['happy'];
+        $counts['confirmed'] += $tabCounts['confirmed'];
+    }
+
+    return $counts;
+}
+
+/**
+ * Get the embedded iframe URL for a Google Sheet tab
+ */
+function getSheetIframeUrl($sheetId, $gid = '0') {
+    return "https://docs.google.com/spreadsheets/d/{$sheetId}/edit?usp=sharing#gid={$gid}";
+}
+
+// Get pagination
+$current_page = intval($_GET['page'] ?? 1);
+if ($current_page < 1) $current_page = 1;
+
+// Fetch leads and stats
+$leads = fetchLeadsWithAdvancedSorting($current_page);
+$total_stats = calculateStatistics();
+
+// ==================== GET DASHBOARD STATISTICS ====================
+function calculateStatistics() {
+    global $db;
+    $all_leads = $db->fetchAll("
+        SELECT 
+            COUNT(*) as total,
+            SUM(CASE WHEN meeting_booked = 1 THEN 1 ELSE 0 END) as meeting_booked,
+            SUM(CASE WHEN comments LIKE '%Happy to Proceed%' THEN 1 ELSE 0 END) as happy_to_proceed,
+            SUM(CASE WHEN comments LIKE '%Confirmed%' THEN 1 ELSE 0 END) as confirmed
+        FROM crm_leads
+    ");
+    return $all_leads[0] ?? [
+        'total' => 0,
+        'meeting_booked' => 0,
+        'happy_to_proceed' => 0,
+        'confirmed' => 0
+    ];
+}
+
+function getShowNames() {
+    global $db;
+    $rows = $db->fetchAll("SELECT DISTINCT COALESCE(NULLIF(show, ''), NULLIF(show_status, ''), 'Unassigned') AS show_name FROM crm_leads ORDER BY show_name ASC");
+    return array_filter(array_map(function ($row) {
+        return trim($row['show_name'] ?? '');
+    }, $rows));
+}
+
+function getLeadFunnelCounts() {
+    global $db;
+    $rows = $db->fetchAll("SELECT 
+        SUM(CASE WHEN LOWER(comments) LIKE '%confirmed%' THEN 1 ELSE 0 END) as won,
+        SUM(CASE WHEN LOWER(comments) LIKE '%happy to proceed%' THEN 1 ELSE 0 END) as contacted,
+        SUM(CASE WHEN meeting_booked = 1 THEN 1 ELSE 0 END) as meeting_booked,
+        SUM(CASE WHEN LOWER(comments) NOT LIKE '%confirmed%' AND LOWER(comments) NOT LIKE '%happy to proceed%' AND meeting_booked = 0 THEN 1 ELSE 0 END) as new
+        FROM crm_leads");
+    return $rows[0] ?? ['won'=>0,'contacted'=>0,'meeting_booked'=>0,'new'=>0];
+}
+
+function getRecentActivity() {
+    global $db;
+    $rows = $db->fetchAll("SELECT lead_id, first_name, last_name, email, updated_at, created_at FROM crm_leads ORDER BY COALESCE(updated_at, created_at, lead_id) DESC LIMIT 5");
+    return $rows ?: [];
+}
+
+// ==================== ADVANCED SORTING FUNCTION ====================
+function fetchLeadsWithAdvancedSorting($page = 1) {
+    global $db;
+    $limit = PAGINATION_LIMIT;
+    $offset = ($page - 1) * $limit;
+    $query = "
+        SELECT *,
+            CASE 
+                WHEN LOWER(comments) LIKE '%confirmed%' THEN 1
+                WHEN LOWER(comments) LIKE '%happy to proceed%' THEN 2
+                WHEN meeting_booked = 1 THEN 3
+                WHEN LOWER(comments) LIKE '%default%' OR (LOWER(comments) NOT LIKE '%confirmed%' AND LOWER(comments) NOT LIKE '%happy to proceed%' AND meeting_booked = 0 AND LOWER(comments) NOT LIKE '%not available%' AND LOWER(comments) NOT LIKE '%not interested%') THEN 4
+                WHEN LOWER(comments) LIKE '%not available%' OR LOWER(comments) LIKE '%not interested%' THEN 5
+                ELSE 4
+            END AS color_priority
+        FROM crm_leads
+        ORDER BY 
+            COALESCE(show_status, 1) ASC,
+            color_priority ASC,
+            lead_date DESC
+        LIMIT ? OFFSET ?
+    ";
+    return $db->fetchAll($query, [$limit, $offset]);
+}
+
+// ==================== HANDLE AJAX REQUESTS ====================
+function handleAJAXRequest($action) {
+    global $db;
+    header('Content-Type: application/json');
+
+    // Custom action to fetch sheet stats based on cell background colors
+    if ($action === 'fetch_sheet_stats') {
+        $tab = $_POST['tab'] ?? '';
+        fetch_sheet_stats_ajax($tab);
+    }
+
+    // Fetch distinct show values for a given sheet tab
+    if ($action === 'fetch_sheet_shows') {
+        $tab = $_POST['tab'] ?? '';
+        fetch_sheet_shows_ajax($tab);
+    }
+
+    if ($action === 'search_leads') {
+        $q = trim($_POST['q'] ?? '');
+        if ($q === '') {
+            echo json_encode(['status'=>'success','results'=>[]]);
+            exit;
+        }
+        $like = '%' . $q . '%';
+        $rows = $db->fetchAll("SELECT lead_id, first_name, last_name, email, company_name FROM crm_leads WHERE first_name LIKE ? OR last_name LIKE ? OR email LIKE ? OR company_name LIKE ? LIMIT 50", [$like,$like,$like,$like]);
+        echo json_encode(['status'=>'success','results'=>$rows]);
+        exit;
+    }
+
+    if (!isset($_POST['email'])) {
+        http_response_code(400);
+        echo json_encode(['status' => 'error', 'message' => 'Email not provided']);
+        exit;
+    }
+
+    $email = sanitize($_POST['email']);
+    $lead = $db->getLeadByEmail($email);
+
+    if (!$lead) {
+        http_response_code(404);
+        echo json_encode(['status' => 'error', 'message' => 'Lead not found']);
+        exit;
+    }
+
+    $update_data = [];
+
+    switch ($action) {
+        case 'increment_call':
+            $update_data['call_attempt'] = $lead['call_attempt'] + 1;
+            break;
+        case 'increment_email':
+            $update_data['email_count'] = $lead['email_count'] + 1;
+            $update_data['email_sent_date'] = date('Y-m-d H:i:s');
+            break;
+        case 'increment_whatsapp':
+            $update_data['whatsapp_msg_count'] = $lead['whatsapp_msg_count'] + 1;
+            break;
+        case 'increment_linkedin':
+            $update_data['linkedin_msg'] = $lead['linkedin_msg'] + 1;
+            break;
+        case 'save_sumup_link':
+            $sumup_link = sanitize($_POST['sumup_link'] ?? '');
+            if (empty($sumup_link)) {
+                $update_data['sumup_custom_link'] = '';
+            } elseif (filter_var($sumup_link, FILTER_VALIDATE_URL)) {
+                $update_data['sumup_custom_link'] = $sumup_link;
+            } else {
+                http_response_code(400);
+                echo json_encode(['status' => 'error', 'message' => 'Invalid URL format']);
+                exit;
+            }
+            break;
+        case 'update_comment':
+            $comment = sanitize($_POST['comment'] ?? '');
+            $existing = $lead['comments'] ?? '';
+            $timestamp = date('Y-m-d H:i:s');
+            $new_comment = $existing . "\n[{$timestamp}] " . $comment;
+            $update_data['comments'] = $new_comment;
+
+            $normalized = strtolower($comment);
+            if (preg_match('/\b(called|spoken)\b/', $normalized)) {
+                $update_data['call_attempt'] = $lead['call_attempt'] + 1;
+            }
+            if (preg_match('/\b(emails?|emailed|email)\b/', $normalized)) {
+                $update_data['email_count'] = $lead['email_count'] + 1;
+                $update_data['email_sent_date'] = date('Y-m-d H:i:s');
+            }
+            if (preg_match('/\b(whatsapp|wad|wa)\b/', $normalized)) {
+                $update_data['whatsapp_msg_count'] = $lead['whatsapp_msg_count'] + 1;
+            }
+            if (strpos($normalized, 'linkedin') !== false) {
+                $update_data['linkedin_msg'] = $lead['linkedin_msg'] + 1;
+            }
+            if (strpos($normalized, 'confirmed') !== false) {
+                $update_data['status_color'] = 'dark_green';
+            } elseif (strpos($normalized, 'happy to proceed') !== false) {
+                $update_data['status_color'] = 'light_green';
+            } elseif (strpos($normalized, 'followup') !== false) {
+                $update_data['status_color'] = 'yellow';
+            }
+            break;
+        case 'toggle_meeting_booked':
+            $update_data['meeting_booked'] = $lead['meeting_booked'] ? 0 : 1;
+            if ($update_data['meeting_booked'] == 1) {
+                $update_data['status_color'] = 'yellow';
+                sendMeetingBookedNotification($lead);
+            }
+            break;
+        default:
+            http_response_code(400);
+            echo json_encode(['status' => 'error', 'message' => 'Unknown action']);
+            exit;
+    }
+
+    $update_data['next_followup'] = calculateNextFollowupDate();
+    $result = $db->updateLeadByEmail($email, $update_data);
+
+    if ($result) {
+        $updated_lead = $db->getLeadByEmail($email);
+        http_response_code(200);
+        echo json_encode([
+            'status' => 'success',
+            'message' => 'Lead updated successfully',
+            'action' => $action,
+            'lead' => $updated_lead
+        ]);
+    } else {
+        http_response_code(500);
+        echo json_encode(['status' => 'error', 'message' => 'Failed to update lead']);
+    }
+    exit;
+}
+
+function calculateNextFollowupDate() {
+    $tomorrow = new DateTime('tomorrow');
+    if ($tomorrow->format('w') == 0) {
+        $tomorrow->modify('+1 day');
+    }
+    return $tomorrow->format('Y-m-d');
+}
+
+function sendMeetingBookedNotification($lead) {
+    $staff_email = STAFF_NOTIFICATION_EMAIL;
+    $subject = '🔔 Meeting Booked - ' . $lead['first_name'] . ' ' . $lead['last_name'];
+    $body = "
+    <html>
+    <head><style>
+        body { font-family: Arial, sans-serif; }
+        .alert { background: #fff3cd; padding: 15px; border-left: 4px solid #ffc107; }
+        table { width: 100%; border-collapse: collapse; margin: 20px 0; }
+        th, td { text-align: left; padding: 10px; border-bottom: 1px solid #ddd; }
+    </style></head>
+    <body>
+        <div class='alert'>
+            <h2>⚠️ Meeting Booked - Action Required</h2>
+            <p>A lead has marked a meeting as booked. Please follow up accordingly.</p>
+        </div>
+        <table>
+            <tr><th>Field</th><th>Value</th></tr>
+            <tr><td>Name</td><td>{$lead['first_name']} {$lead['last_name']}</td></tr>
+            <tr><td>Email</td><td>{$lead['email']}</td></tr>
+            <tr><td>Company</td><td>{$lead['company_name']}</td></tr>
+            <tr><td>Designation</td><td>{$lead['designation']}</td></tr>
+            <tr><td>Mobile</td><td>{$lead['mobile']}</td></tr>
+        </table>
+    </body>
+    </html>";
+    $headers = "MIME-Version: 1.0\r\n";
+    $headers .= "Content-type: text/html; charset=UTF-8\r\n";
+    $headers .= "From: " . MAIL_FROM_EMAIL . "\r\n";
+    mail($staff_email, $subject, $body, $headers);
+}
+
+function getRowColor($lead) {
+    $comments = strtolower($lead['comments'] ?? '');
+    $meeting_booked = intval($lead['meeting_booked'] ?? 0);
+
+    if (strpos($comments, 'not available') !== false || strpos($comments, 'not interested') !== false) {
+        return ['bg' => '#fecaca', 'text' => '#000', 'status' => 'Not Available', 'color_class' => 'red'];
+    }
+    if (strpos($comments, 'confirmed') !== false) {
+        return ['bg' => '#16a34a', 'text' => '#fff', 'status' => 'Confirmed', 'color_class' => 'dark-green'];
+    }
+    if (strpos($comments, 'happy to proceed') !== false) {
+        return ['bg' => '#bbf7d0', 'text' => '#000', 'status' => 'Happy to Proceed', 'color_class' => 'light-green'];
+    }
+    if ($meeting_booked == 1) {
+        return ['bg' => '#fef08a', 'text' => '#000', 'status' => 'Meeting Booked', 'color_class' => 'yellow'];
+    }
+    return ['bg' => '#ffffff', 'text' => '#000', 'status' => 'Default', 'color_class' => 'default'];
+}
+
+function formatPhoneDisplay($phone) {
+    if (strlen($phone) > 20) {
+        return substr($phone, 0, 17) . '...';
+    }
+    return $phone ?: '-';
+}
+
+function truncateComment($text, $length = 50) {
+    if (strlen($text) > $length) {
+        return substr($text, 0, $length) . '...';
+    }
+    return $text ?: '-';
+}
+
+$sheetSummaryCounts = calculateLiveSheetCounts();
+?>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Staff Dashboard - B2B Growth Expo CRM</title>
+    <script src="https://accounts.google.com/gsi/client" async defer></script>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background: #f8f9fa;
+            color: #333;
+        }
+
+        .navbar {
+            background: linear-gradient(rgba(0, 0, 0, 0.4), rgba(0, 0, 0, 0.4)),
+                url('Images/B2B_1.png') center/cover no-repeat;
+            background-size: cover;
+            color: white;
+            padding: 6px 20px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            min-height: 52px;
+            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+            gap: 14px;
+        }
+
+        .navbar-left {
+            display: flex;
+            align-items: center;
+            gap: 16px;
+        }
+
+        .brand-row {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+
+        .brand-logo {
+            height: 32px;
+            width: auto;
+            display: block;
+            border-radius: 4px;
+        }
+
+        .navbar-title {
+            font-size: 18px;
+            font-weight: 700;
+            letter-spacing: -0.01em;
+            margin: 0;
+            white-space: nowrap;
+        }
+
+        .hamburger {
+            position: relative;
+            min-width: 42px;
+            height: 38px;
+            border: none;
+            background: rgba(255, 255, 255, 0.18);
+            border-radius: 12px;
+            cursor: pointer;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            padding: 0;
+            transition: background 0.2s ease, width 0.2s ease;
+            overflow: hidden;
+        }
+
+        .hamburger:hover {
+            background: rgba(255, 255, 255, 0.26);
+        }
+
+        .hamburger-line,
+        .hamburger-label {
+            position: absolute;
+            transition: opacity 0.25s ease, transform 0.25s ease;
+        }
+
+        .hamburger-line {
+            width: 18px;
+            height: 2px;
+            background: white;
+            border-radius: 2px;
+        }
+
+        .hamburger-line:nth-child(1) {
+            transform: translateY(-8px);
+            opacity: 1;
+        }
+
+        .hamburger-line:nth-child(2) {
+            opacity: 1;
+        }
+
+        .hamburger-line:nth-child(3) {
+            transform: translateY(8px);
+            opacity: 1;
+        }
+
+        .hamburger-label {
+            font-size: 12px;
+            font-weight: 700;
+            letter-spacing: 0.2em;
+            opacity: 0;
+            color: white;
+            transform: scale(0.95);
+            white-space: nowrap;
+        }
+
+        .hamburger.active {
+            width: 56px;
+        }
+
+        .hamburger.active .hamburger-line:nth-child(1),
+        .hamburger.active .hamburger-line:nth-child(2),
+        .hamburger.active .hamburger-line:nth-child(3) {
+            opacity: 0;
+        }
+
+        .hamburger.active .hamburger-label {
+            opacity: 1;
+            transform: scale(1);
+        }
+
+        .navbar .user-info {
+            display: flex;
+            align-items: center;
+            gap: 16px;
+        }
+
+        .navbar .logout-btn {
+            background: rgba(255, 255, 255, 0.2);
+            color: white;
+            border: 1px solid rgba(255, 255, 255, 0.3);
+            padding: 8px 16px;
+            border-radius: 4px;
+            cursor: pointer;
+            transition: all 0.3s ease;
+            font-size: 13px;
+            font-weight: 600;
+        }
+
+        .navbar .logout-btn:hover {
+            background: rgba(255, 255, 255, 0.3);
+        }
+
+        .hamburger {
+            background: transparent;
+            border: none;
+            color: white;
+            font-size: 20px;
+            margin-right: 12px;
+            cursor: pointer;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            padding: 6px 8px;
+            border-radius: 6px;
+        }
+
+        .sidebar-overlay {
+            position: fixed;
+            inset: 0;
+            background: rgba(0,0,0,0.3);
+            display: none;
+            z-index: 28;
+        }
+
+        .sidebar-overlay.visible { 
+            display: block; 
+        }
+
+        .sidebar {
+            position: fixed;
+            left: -300px;
+            top: 0;
+            width: 280px;
+            height: 100%;
+            background: #ffffff;
+            box-shadow: 4px 0 20px rgba(15,23,42,0.12);
+            transition: left 0.22s ease;
+            z-index: 30;
+            overflow-y: auto;
+            padding: 18px;
+        }
+
+        .sidebar.open { 
+            left: 0; 
+        }
+
+        .sidebar-header {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            margin-bottom: 16px;
+            padding: 14px 0 8px;
+            background: linear-gradient(180deg, rgba(102,118,234,0.12), transparent 100%);
+            border-radius: 0 0 16px 16px;
+        }
+
+        .sidebar-brand-link {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 100%;
+            text-decoration: none;
+        }
+
+        .sidebar-brand-image {
+            max-width: 170px;
+            width: 100%;
+            height: auto;
+            border-radius: 12px;
+            box-shadow: 0 8px 24px rgba(17, 24, 39, 0.08);
+        }
+
+        .sidebar-list {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            margin-top: 16px;
+        }
+
+        .sidebar-category {
+            border-radius: 14px;
+            overflow: hidden;
+            border: 1px solid #e2e8f0;
+            background: #f8fafc;
+            transition: border-color 0.2s ease, box-shadow 0.2s ease;
+        }
+
+        .sidebar-category:hover {
+            border-color: #c7d2fe;
+            box-shadow: 0 12px 30px rgba(99, 102, 241, 0.08);
+        }
+
+        .sidebar-category-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 12px 16px;
+            background: #f8fafc;
+            color: #1e293b;
+            font-weight: 700;
+            cursor: pointer;
+            transition: background 0.2s ease, color 0.2s ease;
+        }
+
+        .sidebar-category-header:hover {
+            background: #eef2ff;
+        }
+
+        .sidebar-category-icon {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            margin-right: 10px;
+            font-size: 16px;
+        }
+
+        .sidebar-category-label {
+            flex: 1;
+            text-align: left;
+        }
+
+        .sidebar-category-arrow {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 24px;
+            height: 24px;
+            border-radius: 999px;
+            background: rgba(79, 70, 229, 0.12);
+            color: #4338ca;
+            transition: transform 0.2s ease;
+        }
+
+        .sidebar-category-header:hover .sidebar-category-arrow {
+            transform: rotate(90deg);
+        }
+
+        .sidebar-category.open .sidebar-category-arrow {
+            transform: rotate(90deg);
+        }
+
+        .sidebar-submenu {
+            max-height: 0;
+            opacity: 0;
+            visibility: hidden;
+            overflow: hidden;
+            background: #ffffff;
+            transition: max-height 0.25s ease, opacity 0.25s ease;
+            padding: 0 0;
+        }
+
+        .sidebar-category:hover .sidebar-submenu,
+        .sidebar-category.open .sidebar-submenu {
+            max-height: 1000px;
+            opacity: 1;
+            visibility: visible;
+        }
+
+        .sidebar-submenu {
+            border-top: 1px solid rgba(226, 232, 240, 0.9);
+        }
+
+        .sidebar-item {
+            text-align: left;
+            padding: 12px 14px;
+            border-radius: 0;
+            background: transparent;
+            border: none;
+            cursor: pointer;
+            font-weight: 600;
+            color: #1f2937;
+            transition: all 0.2s ease;
+        }
+
+        .sidebar-item:hover {
+            background: #eef2ff;
+            border-color: #c7d2fe;
+            transform: translateX(2px);
+        }
+
+        .sidebar-item.active {
+            background: #eef2ff;
+            border-color: #4f46e5;
+            color: #3730a3;
+            box-shadow: 0 8px 20px rgba(99,102,241,0.08);
+        }
+
+        /* Google Account Sync Button */
+        .sidebar-auth-section {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            padding: 12px 0;
+            margin-top: 12px;
+            border-top: 1px solid #e5e7eb;
+            padding-top: 12px;
+        }
+
+        .sidebar-auth-button {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+            padding: 10px 12px;
+            background: linear-gradient(135deg, #4285f4 0%, #2d5ac6 100%);
+            color: white;
+            border: none;
+            border-radius: 8px;
+            font-weight: 600;
+            font-size: 13px;
+            cursor: pointer;
+            transition: all 0.3s ease;
+            box-shadow: 0 2px 8px rgba(66, 133, 244, 0.3);
+        }
+
+        .sidebar-auth-button:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 4px 12px rgba(66, 133, 244, 0.4);
+        }
+
+        .sidebar-auth-button:active {
+            transform: translateY(0);
+        }
+
+        .sidebar-refresh-link {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 6px;
+            padding: 8px 12px;
+            background: #f3f4f6;
+            color: #374151;
+            border: 1px solid #d1d5db;
+            border-radius: 6px;
+            font-weight: 500;
+            font-size: 12px;
+            cursor: pointer;
+            transition: all 0.2s ease;
+            text-decoration: none;
+        }
+
+        .sidebar-refresh-link:hover {
+            background: #e5e7eb;
+            border-color: #9ca3af;
+        }
+
+        .container {
+            max-width: 100%;
+            width: 100%;
+            margin: 0 auto;
+            padding: 16px 14px 24px;
+        }
+
+        .header {
+            margin-bottom: 18px;
+        }
+
+        .header h2 {
+            font-size: 28px;
+            margin-bottom: 8px;
+            color: #333;
+        }
+
+        .header p {
+            color: #666;
+            font-size: 13px;
+        }
+
+        .stats-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+            gap: 12px;
+            margin-bottom: 24px;
+        }
+
+        body.sheet-mode .container {
+            padding: 0;
+        }
+
+        body.sheet-mode .sheets-container {
+            border-radius: 0;
+            box-shadow: none;
+            margin-bottom: 0;
+        }
+
+        html, body {
+            min-height: 100%;
+        }
+
+        body.sheet-mode {
+            overflow: hidden;
+            height: 100%;
+        }
+
+        .sheet-header-row {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-between;
+            align-items: center;
+            gap: 12px;
+            padding: 12px 16px;
+            background: #f8fafc;
+            border-bottom: 1px solid #e5e7eb;
+            font-size: 14px;
+            font-weight: 600;
+            color: #111827;
+        }
+
+        .sheet-header-left {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 12px;
+            min-width: 240px;
+        }
+
+        .sheet-header-name {
+            font-size: 15px;
+            font-weight: 700;
+            color: #111827;
+            white-space: nowrap;
+        }
+
+        .sheet-header-filter {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+
+        .sheet-filter-label {
+            font-size: 13px;
+            color: #4b5563;
+            font-weight: 700;
+            white-space: nowrap;
+        }
+
+        .sheet-filter-select {
+            border: 1px solid #d1d5db;
+            border-radius: 10px;
+            padding: 8px 12px;
+            background: white;
+            color: #111827;
+            font-size: 13px;
+            min-width: 180px;
+            appearance: none;
+        }
+
+        .sheet-header-stats {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 12px;
+            align-items: center;
+            justify-content: flex-end;
+            flex: 2 1 500px;
+            min-width: 220px;
+        }
+
+        .sheet-header-stat-card {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            min-width: 170px;
+            padding: 10px 14px;
+            border-radius: 10px;
+            background: white;
+            box-shadow: 0 2px 8px rgba(17, 24, 39, 0.06);
+            border-left: 4px solid transparent;
+            gap: 8px;
+        }
+
+        .sheet-header-stat-card.total { border-left-color: #667eea; }
+        .sheet-header-stat-card.meetings { border-left-color: #f6c85f; }
+        .sheet-header-stat-card.happy { border-left-color: #7fc289; }
+        .sheet-header-stat-card.confirmed { border-left-color: #4a8f44; }
+
+        .sheet-header-stat-card .label {
+            color: #4b5563;
+            font-size: 12px;
+            font-weight: 700;
+        }
+
+        .sheet-header-stat-card .value {
+            color: #111827;
+            font-size: 15px;
+            font-weight: 700;
+            white-space: nowrap;
+        }
+
+        .stat-card {
+            background: white;
+            border-radius: 10px;
+            padding: 14px 16px;
+            box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+            border-left: 4px solid #667eea;
+            min-height: 90px;
+        }
+
+        .stat-card-label {
+            font-size: 11px;
+            color: #7c7c7c;
+            text-transform: uppercase;
+            font-weight: 700;
+            margin-bottom: 6px;
+            letter-spacing: 0.4px;
+        }
+
+        .stat-card-value {
+            font-size: 28px;
+            font-weight: 700;
+            color: #222;
+        }
+
+        .stat-card-change {
+            font-size: 12px;
+            color: #666;
+            margin-top: 8px;
+        }
+
+        .sheets-container {
+            background: white;
+            border-radius: 8px;
+            box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+            overflow: hidden;
+            margin-bottom: 0;
+            display: none;
+            width: 100%;
+        }
+
+        .sheets-container.active {
+            display: block;
+        }
+
+        .sheets-header {
+            padding: 12px 16px;
+            background: #f8fafc;
+            border-bottom: 1px solid #e5e7eb;
+            font-weight: 600;
+            color: #111827;
+            font-size: 14px;
+        }
+
+        .sheets-iframe {
+            width: 100%;
+            height: 100%;
+            border: none;
+            display: block;
+        }
+
+        /* Hide sheet tabs and other UI elements in embedded view */
+        .sheets-iframe-wrapper {
+            position: relative;
+            width: 100%;
+            height: calc(100vh - 130px);
+            overflow: hidden;
+            background: white;
+        }
+
+        /* Hide sheet tabs at the bottom of Google Sheets iframe */
+        .sheets-iframe {
+            /* This helps prevent users from interacting with the sheet selector */
+            pointer-events: auto;
+        }
+
+        .table-wrapper {
+            background: white;
+            border-radius: 8px;
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
+            overflow: hidden;
+            margin-bottom: 40px;
+        }
+
+        .table-header {
+            padding: 20px 30px;
+            border-bottom: 1px solid #e5e7eb;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+
+        .table-header h3 {
+            font-size: 18px;
+            color: #333;
+        }
+
+        .table-scroll {
+            overflow-x: auto;
+            -webkit-overflow-scrolling: touch;
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 13px;
+        }
+
+        table thead {
+            background: #f8f9fa;
+            position: sticky;
+            top: 0;
+            z-index: 10;
+        }
+
+        table th {
+            padding: 15px 12px;
+            text-align: left;
+            font-weight: 600;
+            color: #666;
+            border-bottom: 2px solid #e5e7eb;
+            white-space: nowrap;
+        }
+
+        table tbody tr {
+            border-bottom: 1px solid #e5e7eb;
+            transition: box-shadow 0.2s ease;
+        }
+
+        table tbody tr:hover {
+            box-shadow: inset 0 0 0 2px rgba(102, 126, 234, 0.1);
+        }
+
+        table td {
+            padding: 15px 12px;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            max-width: 200px;
+        }
+
+        table tbody tr[data-color="red"] {
+            background-color: #fecaca;
+            font-weight: 600;
+        }
+
+        table tbody tr[data-color="dark-green"] {
+            background-color: #16a34a;
+            color: white;
+        }
+
+        table tbody tr[data-color="light-green"] {
+            background-color: #bbf7d0;
+        }
+
+        table tbody tr[data-color="yellow"] {
+            background-color: #fef08a;
+        }
+
+        .btn-group {
+            display: flex;
+            gap: 6px;
+            align-items: center;
+        }
+
+        .btn-small {
+            background: #667eea;
+            color: white;
+            border: none;
+            padding: 6px 10px;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 11px;
+            font-weight: 600;
+            transition: all 0.2s ease;
+            white-space: nowrap;
+        }
+
+        .btn-small:hover {
+            background: #764ba2;
+            transform: translateY(-1px);
+        }
+
+        .btn-sumup {
+            background: #10b981;
+            color: white;
+            border: none;
+            padding: 6px 10px;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 11px;
+            font-weight: 600;
+            transition: all 0.2s ease;
+            white-space: nowrap;
+        }
+
+        .btn-sumup:hover {
+            background: #059669;
+            transform: translateY(-1px);
+        }
+
+        .sumup-input {
+            padding: 6px 8px;
+            border: 1px solid #ddd;
+            border-radius: 4px;
+            font-size: 11px;
+            flex: 0 1 180px;
+            min-width: 120px;
+        }
+
+        .sumup-input:focus {
+            outline: none;
+            border-color: #10b981;
+            box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.1);
+        }
+
+        .sumup-input-container {
+            display: flex;
+            gap: 6px;
+            align-items: center;
+            flex-wrap: wrap;
+        }
+
+        .status-badge {
+            display: inline-block;
+            padding: 4px 8px;
+            border-radius: 4px;
+            background: rgba(102, 126, 234, 0.1);
+            color: #667eea;
+            font-size: 11px;
+            font-weight: 600;
+        }
+
+        .ui-notification {
+            position: fixed;
+            right: 20px;
+            top: 20px;
+            z-index: 1000;
+            background: #111827;
+            color: #ffffff;
+            padding: 12px 16px;
+            border-radius: 10px;
+            font-size: 13px;
+            opacity: 0.95;
+            display: none;
+        }
+
+        .ui-notification.visible {
+            display: block;
+        }
+
+        .ui-notification.success {
+            background: #10b981;
+        }
+
+        .ui-notification.error {
+            background: #ef4444;
+        }
+
+        @media (max-width: 640px) {
+            .navbar {
+                flex-direction: column;
+                gap: 15px;
+            }
+            .navbar h1 {
+                font-size: 18px;
+            }
+            table {
+                font-size: 12px;
+            }
+            table th, table td {
+                padding: 10px 8px;
+            }
+            .btn-small {
+                padding: 5px 8px;
+                font-size: 10px;
+            }
+        }
+    </style>
+</head>
+<body>
+    <!-- Navigation Bar -->
+    <div class="navbar">
+        <div class="navbar-left">
+            <div class="brand-row">
+                <a href="https://b2bgrowthexpo.com" target="_blank" rel="noopener noreferrer">
+                    <img src="Images/B2B.png" alt="B2B Growth Expo" class="brand-logo" />
+                </a>
+                <div class="navbar-title">B2B Growth Expo CRM</div>
+            </div>
+            <button id="hamburgerBtn" class="hamburger" aria-label="Open menu">
+                <span class="hamburger-line"></span>
+                <span class="hamburger-line"></span>
+                <span class="hamburger-line"></span>
+                <span class="hamburger-label">B2B</span>
+            </button>
+        </div>
+        <div class="user-info">
+            <div class="user-name">👤 <?php echo htmlspecialchars($current_user); ?></div>
+            <button class="logout-btn" onclick="logout()">Logout</button>
+        </div>
+    </div>
+
+    <!-- Sidebar Navigation -->
+    <div id="sidebarOverlay" class="sidebar-overlay"></div>
+    <aside id="sidebar" class="sidebar" aria-hidden="true">
+        <div class="sidebar-header">
+            <a href="https://b2bgrowthexpo.com" target="_blank" rel="noopener noreferrer" class="sidebar-brand-link">
+                <img src="Images/B2B.png" alt="B2B Growth Expo" class="sidebar-brand-image" />
+            </a>
+        </div>
+        <div class="sidebar-list" id="sidebarList">
+            <div class="sidebar-item active" onclick="showHomeView()"><span class="sidebar-category-icon">🏠</span>Dashboard</div>
+            <div class="sidebar-category" id="salesManagementCategory">
+                <div class="sidebar-category-header" onclick="toggleSidebarCategory(this)">
+                    <span class="sidebar-category-icon">💼</span>
+                    <span class="sidebar-category-label">Sales Management</span>
+                    <span class="sidebar-category-arrow">›</span>
+                </div>
+                <div class="sidebar-submenu" id="salesSubmenu"></div>
+            </div>
+            <div class="sidebar-category">
+                <div class="sidebar-category-header" onclick="toggleSidebarCategory(this)">
+                    <span class="sidebar-category-icon">🏢</span>
+                    <span class="sidebar-category-label">Exhibitor Management</span>
+                    <span class="sidebar-category-arrow">›</span>
+                </div>
+                <div class="sidebar-submenu">
+                    <div class="sidebar-item" data-tab="exhibitors" onclick="showSheetTab('exhibitors')">🏢 Onboarded Exhibitors</div>
+                </div>
+            </div>
+            <div class="sidebar-category">
+                <div class="sidebar-category-header" onclick="toggleSidebarCategory(this)">
+                    <span class="sidebar-category-icon">🎤</span>
+                    <span class="sidebar-category-label">Speakers Management</span>
+                    <span class="sidebar-category-arrow">›</span>
+                </div>
+                <div class="sidebar-submenu">
+                    <div class="sidebar-item" data-tab="speakers" onclick="showSheetTab('speakers')">🎤 Onboarded Speakers</div>
+                    <div class="sidebar-item" data-tab="speaker_execution" onclick="showSheetTab('speaker_execution')">🎬 Speaker Execution</div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Google Account Sync Section -->
+        <div class="sidebar-auth-section">
+            <button class="sidebar-auth-button" onclick="openGoogleAuthWindow()" title="Sign into Google to enable editing">
+                🔑 Sync Google Account
+            </button>
+            <button class="sidebar-refresh-link" onclick="refreshSheetView()" title="Refresh to apply new authentication">
+                🔄 Refresh Sheet View
+            </button>
+        </div>
+    </aside>
+
+    <div id="uiNotification" class="ui-notification"></div>
+
+    <!-- Main Container -->
+    <div class="container">
+        <!-- Home View -->
+        <div id="homeView" style="display:none; margin-bottom: 24px;">
+            <div style="display:flex; justify-content:space-between; gap:16px; align-items:center; margin-bottom:18px;">
+                <div style="flex:1; background:white; border-radius:8px; padding:18px; box-shadow:0 2px 8px rgba(0,0,0,0.06);">
+                    <h2 style="margin-bottom:6px;">Welcome Back, <?php echo htmlspecialchars($current_user); ?></h2>
+                    <div style="display:flex; gap:12px; align-items:center;">
+                        <div id="liveClock" style="color:#6b7280; font-weight:600;"></div>
+                    </div>
+                </div>
+                <div style="width:320px; display:flex; gap:8px;">
+                    <button onclick="window.location='register.php'" class="btn-small" style="width:100%;">Add New Lead</button>
+                </div>
+            </div>
+
+            <div class="stats-grid" style="margin-bottom:18px;">
+                <div class="stat-card">
+                    <div class="stat-card-label">📊 Total Leads</div>
+                    <div class="stat-card-value"><?php echo $sheetSummaryCounts['total'] ?? 0; ?></div>
+                    <div class="stat-card-change">Across active sheet tabs</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-card-label">📅 Meeting Booked</div>
+                    <div class="stat-card-value"><?php echo $sheetSummaryCounts['meetings'] ?? 0; ?></div>
+                    <div class="stat-card-change">Yellow rows</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-card-label">✅ Happy to Proceed</div>
+                    <div class="stat-card-value"><?php echo $sheetSummaryCounts['happy'] ?? 0; ?></div>
+                    <div class="stat-card-change">Light green rows</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-card-label">🎉 Confirmed</div>
+                    <div class="stat-card-value"><?php echo $sheetSummaryCounts['confirmed'] ?? 0; ?></div>
+                    <div class="stat-card-change">Dark green rows</div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Header -->
+        <div class="header" id="mainHeader">
+            <h2>Dashboard</h2>
+            <p>Manage and track all leads in one place</p>
+        </div>
+
+        <!-- Statistics Cards -->
+        <div id="dashboardStats" class="stats-grid">
+            <div class="stat-card">
+                <div class="stat-card-label">📈 Total Leads</div>
+                <div class="stat-card-value"><?php echo $total_stats['total'] ?? 0; ?></div>
+                <div class="stat-card-change">Active in CRM</div>
+            </div>
+
+            <div class="stat-card">
+                <div class="stat-card-label">📅 Meeting Booked</div>
+                <div class="stat-card-value"><?php echo $total_stats['meeting_booked'] ?? 0; ?></div>
+                <div class="stat-card-change">Requires follow-up</div>
+            </div>
+
+            <div class="stat-card">
+                <div class="stat-card-label">✅ Happy to Proceed</div>
+                <div class="stat-card-value"><?php echo $total_stats['happy_to_proceed'] ?? 0; ?></div>
+                <div class="stat-card-change">Moving forward</div>
+            </div>
+
+            <div class="stat-card">
+                <div class="stat-card-label">🎉 Confirmed</div>
+                <div class="stat-card-value"><?php echo $total_stats['confirmed'] ?? 0; ?></div>
+                <div class="stat-card-change">Closed deals</div>
+            </div>
+        </div>
+
+        <!-- Google Sheets Iframe Containers -->
+        <div id="sheetsContainer">
+            <!-- Sheet containers will be dynamically generated here -->
+        </div>
+
+        <!-- Leads Table -->
+        <div id="listView" class="table-wrapper">
+            <div class="table-header">
+                <h3>All Leads</h3>
+            </div>
+
+            <div class="table-scroll">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Assigned To</th>
+                            <th>Lead Source</th>
+                            <th>Name</th>
+                            <th>Mobile</th>
+                            <th>Email</th>
+                            <th>Company</th>
+                            <th>Show</th>
+                            <th>Next Follow-up</th>
+                            <th>Calls</th>
+                            <th>Emails</th>
+                            <th>WhatsApp</th>
+                            <th>LinkedIn</th>
+                            <th>Status</th>
+                            <th>SumUp Link</th>
+                            <th>Comments</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <?php if (empty($leads)): ?>
+                            <tr>
+                                <td colspan="15" style="text-align: center; padding: 30px; color: #999;">
+                                    No leads found. Start by adding new leads through the webhook.
+                                </td>
+                            </tr>
+                        <?php else: ?>
+                            <?php foreach ($leads as $lead): ?>
+                                <?php 
+                                $color_info = getRowColor($lead);
+                                ?>
+                                <tr data-color="<?php echo $color_info['color_class']; ?>" 
+                                    data-email="<?php echo htmlspecialchars($lead['email']); ?>"
+                                    style="background-color: <?php echo $color_info['bg']; ?>; color: <?php echo $color_info['text']; ?>;">
+                                    <td><?php echo htmlspecialchars($lead['assigned_to'] ?? 'Unassigned'); ?></td>
+                                    <td><?php echo htmlspecialchars($lead['lead_source'] ?? '-'); ?></td>
+                                    <td><strong><?php echo htmlspecialchars($lead['first_name'] . ' ' . $lead['last_name']); ?></strong></td>
+                                    <td><?php echo formatPhoneDisplay($lead['mobile']); ?></td>
+                                    <td>
+                                        <a href="mailto:<?php echo htmlspecialchars($lead['email']); ?>" 
+                                           style="color: inherit; text-decoration: none;">
+                                            <?php echo htmlspecialchars($lead['email']); ?>
+                                        </a>
+                                    </td>
+                                    <td><?php echo htmlspecialchars($lead['company_name'] ?? '-'); ?></td>
+                                    <td>
+                                        <span class="status-badge">
+                                            <?php echo ($lead['show_status'] == 1) ? '✓ Active' : '✗ Inactive'; ?>
+                                        </span>
+                                    </td>
+                                    <td><strong><?php echo htmlspecialchars($lead['next_followup'] ?? '-'); ?></strong></td>
+                                    
+                                    <td>
+                                        <div class="btn-group">
+                                            <button class="btn-small" onclick="incrementField('<?php echo htmlspecialchars($lead['email']); ?>', 'increment_call', this)">
+                                                📞 +1 (<?php echo $lead['call_attempt']; ?>)
+                                            </button>
+                                        </div>
+                                    </td>
+                                    <td>
+                                        <div class="btn-group">
+                                            <button class="btn-small" onclick="incrementField('<?php echo htmlspecialchars($lead['email']); ?>', 'increment_email', this)">
+                                                ✉️ +1 (<?php echo $lead['email_count']; ?>)
+                                            </button>
+                                        </div>
+                                    </td>
+                                    <td>
+                                        <div class="btn-group">
+                                            <button class="btn-small" onclick="incrementField('<?php echo htmlspecialchars($lead['email']); ?>', 'increment_whatsapp', this)">
+                                                💬 +1 (<?php echo $lead['whatsapp_msg_count']; ?>)
+                                            </button>
+                                        </div>
+                                    </td>
+                                    <td>
+                                        <div class="btn-group">
+                                            <button class="btn-small" onclick="incrementField('<?php echo htmlspecialchars($lead['email']); ?>', 'increment_linkedin', this)">
+                                                🔗 +1 (<?php echo $lead['linkedin_msg']; ?>)
+                                            </button>
+                                        </div>
+                                    </td>
+                                    <td>
+                                        <span class="status-badge"><?php echo $color_info['status']; ?></span>
+                                    </td>
+                                    
+                                    <td>
+                                        <div class="sumup-input-container">
+                                            <input type="text" 
+                                                   class="sumup-input" 
+                                                   id="sumup_<?php echo htmlspecialchars($lead['email']); ?>"
+                                                   placeholder="Paste SumUp link..."
+                                                   value="<?php echo htmlspecialchars($lead['sumup_custom_link'] ?? ''); ?>"
+                                                   title="Paste custom SumUp discount link here">
+                                            <button class="btn-sumup" 
+                                                    onclick="saveSumUpLink('<?php echo htmlspecialchars($lead['email']); ?>', this)">
+                                                💾 Save
+                                            </button>
+                                        </div>
+                                    </td>
+                                    
+                                    <td>
+                                        <div title="<?php echo htmlspecialchars($lead['comments']); ?>">
+                                            <?php echo truncateComment($lead['comments'], 40); ?>
+                                        </div>
+                                    </td>
+                                </tr>
+                            <?php endforeach; ?>
+                        <?php endif; ?>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // ==================== GOOGLE SHEETS TAB CONFIGURATION ====================
+        const sheetTabs = <?php echo GOOGLE_SHEET_TABS; ?>;
+        const googleSheetId = "<?php echo GOOGLE_SHEET_ID; ?>";
+        const googleOAuthClientId = "<?php echo GOOGLE_OAUTH_CLIENT_ID; ?>";
+        const showFilterOptions = <?php echo json_encode(array_merge(['All Shows'], getShowNames())); ?>;
+        const sheetTabsWithStats = ['sales_exhibitors','sales_speakers','sponsors','investor_pitch','partners_suppliers'];
+        const currentShowFilters = {};
+
+        // ==================== GOOGLE SHEETS AUTHENTICATION ====================
+        let googleTokenClient = null;
+        let lastTokenResponse = null;
+
+        function initializeGoogleIdentityClient() {
+            if (typeof google === 'undefined' || !google.accounts || !google.accounts.oauth2) {
+                return;
+            }
+
+            googleTokenClient = google.accounts.oauth2.initTokenClient({
+                client_id: googleOAuthClientId,
+                scope: 'email profile',
+                callback: handleGoogleTokenResponse,
+            });
+        }
+
+        function openGoogleAuthWindow() {
+            if (!googleTokenClient) {
+                initializeGoogleIdentityClient();
+            }
+
+            if (!googleTokenClient) {
+                showNotification('⚠️ Google Identity Services library not ready. Refresh and try again.', 'error');
+                return;
+            }
+
+            googleTokenClient.requestAccessToken({ prompt: 'consent' });
+            showNotification('🔐 Opening secure Google sign-in popup...', 'success');
+        }
+
+        function handleGoogleTokenResponse(response) {
+            if (!response || response.error) {
+                const message = response?.error_description || response?.error || 'Authentication failed or was cancelled';
+                showNotification('⚠️ Google authentication error: ' + message, 'error');
+                return;
+            }
+
+            lastTokenResponse = response;
+            showNotification('✅ Google authenticated successfully. Reloading sheet view...', 'success');
+            refreshSheetView(true);
+        }
+
+        function refreshSheetView(isAfterAuth = false, tabKey = null) {
+            const sheetKey = tabKey || document.querySelector('.sheets-container.active')?.id;
+            if (!sheetKey) {
+                if (!isAfterAuth) {
+                    showNotification('⚠️ Please select a sheet tab first', 'error');
+                }
+                return;
+            }
+
+            const activeSheet = document.getElementById(sheetKey);
+            if (!activeSheet) {
+                showNotification('⚠️ Sheet container not found', 'error');
+                return;
+            }
+
+            const wrapper = activeSheet.querySelector('.sheets-iframe-wrapper');
+            if (!wrapper) {
+                showNotification('⚠️ Sheet container not found', 'error');
+                return;
+            }
+
+            const sheetConfig = sheetTabs[sheetKey];
+            if (!sheetConfig) {
+                showNotification('⚠️ Sheet configuration not found', 'error');
+                return;
+            }
+
+            const sheetId = sheetConfig.spreadsheet_id || googleSheetId;
+
+            if (isAfterAuth) {
+                showNotification('✓ Sheet access updated. Reloading sheet...', 'success');
+            } else {
+                showNotification('🔄 Refreshing sheet view...', 'success');
+            }
+
+            const timestamp = Date.now();
+            const filterValue = currentShowFilters[sheetKey] || 'All Shows';
+            const filterParam = filterValue && filterValue !== 'All Shows' ? `&showFilter=${encodeURIComponent(filterValue)}` : '';
+            const iframeUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/edit?usp=sharing#gid=${sheetConfig.gid}&t=${timestamp}${filterParam}`;
+
+            const oldIframe = wrapper.querySelector('.sheets-iframe');
+            if (oldIframe) {
+                oldIframe.remove();
+            }
+
+            const newIframe = document.createElement('iframe');
+            newIframe.id = `${sheetKey}-iframe`;
+            newIframe.className = 'sheets-iframe';
+            newIframe.src = iframeUrl;
+            newIframe.setAttribute('allow', 'camera *; microphone *; geolocation *; encrypted-media *');
+            newIframe.setAttribute('allowfullscreen', 'true');
+            newIframe.setAttribute('webkitallowfullscreen', 'true');
+            newIframe.setAttribute('mozallowfullscreen', 'true');
+            newIframe.setAttribute('title', sheetConfig.label);
+
+            wrapper.appendChild(newIframe);
+
+            if (isAfterAuth) {
+                setTimeout(() => {
+                    showNotification('✅ Sheet is now ready! You have full editing access.', 'success');
+                }, 1000);
+            }
+        }
+
+        // ==================== INITIALIZE SHEET CONTAINERS ====================
+        function initializeSheetContainers() {
+            const container = document.getElementById('sheetsContainer');
+            if (!container) return;
+
+            for (const [key, config] of Object.entries(sheetTabs)) {
+                // Use the gid parameter to ensure only the specific sheet tab opens
+                const sheetId = config.spreadsheet_id || googleSheetId;
+                const iframeUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/edit?usp=sharing#gid=${config.gid}`;
+                const showStats = sheetTabsWithStats.includes(key);
+                const statsSection = showStats ? `<div class="sheet-header-stats" id="${key}-stats"></div>` : '';
+                const filterSection = showStats ? `<div class="sheet-header-filter" id="${key}-filter"></div>` : '';
+                
+                const sheetDiv = document.createElement('div');
+                sheetDiv.id = key;
+                sheetDiv.className = 'sheets-container';
+                sheetDiv.innerHTML = `
+                    <div class="sheet-header-row">
+                        <div class="sheet-header-left">
+                            <div class="sheet-header-name">${config.label}</div>
+                            ${filterSection}
+                        </div>
+                        ${statsSection}
+                    </div>
+                    <div class="sheets-iframe-wrapper">
+                        <iframe id="${key}-iframe" class="sheets-iframe" 
+                                src="${iframeUrl}" 
+                                allow="camera *; microphone *; geolocation *; encrypted-media *"
+                                allowfullscreen="true" 
+                                webkitallowfullscreen="true" 
+                                mozallowfullscreen="true"
+                                title="${config.label}">
+                        </iframe>
+                    </div>
+                    <div style="padding: 10px; background: #f0f0f0; font-size: 12px; color: #666; text-align: center;">
+                        💡 To switch sheets, use the sidebar menu • Only this sheet is visible
+                    </div>
+                `;
+                container.appendChild(sheetDiv);
+            }
+        }
+
+        // ==================== SIDEBAR NAVIGATION ====================
+        function initSidebar() {
+            const sidebar = document.getElementById('sidebar');
+            const overlay = document.getElementById('sidebarOverlay');
+            const hamburger = document.getElementById('hamburgerBtn');
+            
+            hamburger.addEventListener('click', (event) => {
+                event.stopPropagation();
+                sidebar.classList.toggle('open');
+                overlay.classList.toggle('visible');
+                hamburger.classList.toggle('active');
+                hamburger.setAttribute('aria-label', sidebar.classList.contains('open') ? 'Close menu' : 'Open menu');
+            });
+            
+            overlay.addEventListener('click', () => {
+                sidebar.classList.remove('open');
+                overlay.classList.remove('visible');
+                hamburger.classList.remove('active');
+                hamburger.setAttribute('aria-label', 'Open menu');
+            });
+
+            document.addEventListener('click', (event) => {
+                if (!hamburger.contains(event.target) && !sidebar.contains(event.target)) {
+                    if (sidebar.classList.contains('open')) {
+                        sidebar.classList.remove('open');
+                        overlay.classList.remove('visible');
+                    }
+                    if (hamburger.classList.contains('active')) {
+                        hamburger.classList.remove('active');
+                        hamburger.setAttribute('aria-label', 'Open menu');
+                    }
+                }
+            });
+
+            // Populate sidebar with sheet tabs under Sales Management
+            const salesSubmenu = document.getElementById('salesSubmenu');
+            if (salesSubmenu) {
+                salesSubmenu.innerHTML = '';
+                const excludedSheetTabs = ['speaker_execution', 'exhibitors', 'speakers'];
+                for (const [key, config] of Object.entries(sheetTabs)) {
+                    if (excludedSheetTabs.includes(key)) {
+                        continue;
+                    }
+                    const item = document.createElement('div');
+                    item.className = 'sidebar-item';
+                    item.textContent = config.label;
+                    item.dataset.tab = key;
+                    item.onclick = () => {
+                        showSheetTab(key);
+                        closeSidebar();
+                    };
+                    salesSubmenu.appendChild(item);
+                }
+            }
+        }
+
+        function toggleSidebarCategory(header) {
+            const category = header.closest('.sidebar-category');
+            if (!category) return;
+            category.classList.toggle('open');
+        }
+
+        function openExternalLink(element) {
+            const url = element.dataset.url;
+            if (!url) return;
+            window.open(url, '_blank');
+            closeSidebar();
+        }
+
+        function closeSidebar() {
+            const sidebar = document.getElementById('sidebar');
+            const overlay = document.getElementById('sidebarOverlay');
+            const hamburger = document.getElementById('hamburgerBtn');
+            sidebar.classList.remove('open');
+            overlay.classList.remove('visible');
+            if (hamburger) {
+                hamburger.classList.remove('active');
+                hamburger.setAttribute('aria-label', 'Open menu');
+            }
+        }
+
+        function setSheetMode(enabled) {
+            document.body.classList.toggle('sheet-mode', enabled);
+        }
+
+        function showHomeView() {
+            // Hide all sheets
+            document.querySelectorAll('.sheets-container').forEach(el => {
+                el.classList.remove('active');
+            });
+            
+            // Show home dashboard
+            document.getElementById('homeView').style.display = '';
+            document.getElementById('mainHeader').style.display = 'none';
+            document.getElementById('listView').style.display = 'none';
+            document.getElementById('dashboardStats').style.display = 'none';
+            
+            setSheetMode(false);
+            
+            // Update sidebar active state
+            updateSidebarActive(null);
+            closeSidebar();
+        }
+
+        function showSheetTab(tabKey) {
+            // Hide home and dashboard controls
+            document.getElementById('homeView').style.display = 'none';
+            document.getElementById('listView').style.display = 'none';
+            document.getElementById('mainHeader').style.display = 'none';
+            document.getElementById('dashboardStats').style.display = 'none';
+            
+            // Hide all sheets first
+            document.querySelectorAll('.sheets-container').forEach(el => {
+                el.classList.remove('active');
+            });
+            
+            // Show the selected sheet
+            const container = document.getElementById(tabKey);
+            if (container) {
+                container.classList.add('active');
+                setSheetMode(true);
+                renderSheetFilter(tabKey);
+                fetchAndRenderSheetStats(tabKey);
+                refreshSheetView(false, tabKey);
+            }
+            
+            // Update sidebar active state
+            updateSidebarActive(tabKey);
+            closeSidebar();
+        }
+
+        function updateSidebarActive(activeKey) {
+            const items = document.querySelectorAll('.sidebar-item');
+            items.forEach((item, index) => {
+                item.classList.remove('active');
+                
+                if (activeKey === null && index === 0) {
+                    item.classList.add('active');
+                } else if (activeKey && item.dataset.tab === activeKey) {
+                    item.classList.add('active');
+                }
+            });
+        }
+
+        // ==================== LEAD MANAGEMENT FUNCTIONS ====================
+        async function incrementField(email, action, button) {
+            button.disabled = true;
+            const form = new FormData();
+            form.append('action', action);
+            form.append('email', email);
+            
+            try {
+                const response = await fetch('staff-dashboard.php', {
+                    method: 'POST',
+                    headers: { 'X-Requested-With': 'XMLHttpRequest' },
+                    body: form
+                });
+                
+                const data = await response.json();
+                if (data.status === 'success') {
+                    showNotification('Updated successfully', 'success');
+                    location.reload();
+                } else {
+                    showNotification('Error: ' + data.message, 'error');
+                }
+            } catch (e) {
+                showNotification('Network error', 'error');
+                console.error(e);
+            } finally {
+                button.disabled = false;
+            }
+        }
+
+        async function saveSumUpLink(email, button) {
+            const input = document.getElementById('sumup_' + email);
+            const link = input.value.trim();
+            
+            button.disabled = true;
+            const form = new FormData();
+            form.append('action', 'save_sumup_link');
+            form.append('email', email);
+            form.append('sumup_link', link);
+            
+            try {
+                const response = await fetch('staff-dashboard.php', {
+                    method: 'POST',
+                    headers: { 'X-Requested-With': 'XMLHttpRequest' },
+                    body: form
+                });
+                
+                const data = await response.json();
+                if (data.status === 'success') {
+                    showNotification('SumUp link saved', 'success');
+                } else {
+                    showNotification('Error: ' + data.message, 'error');
+                }
+            } catch (e) {
+                showNotification('Network error', 'error');
+                console.error(e);
+            } finally {
+                button.disabled = false;
+            }
+        }
+
+        function renderSheetFilter(tabKey) {
+            const filterContainer = document.getElementById(`${tabKey}-filter`);
+            if (!filterContainer) return;
+
+            const showFilter = currentShowFilters[tabKey] || 'All Shows';
+            filterContainer.innerHTML = '';
+
+            const label = document.createElement('span');
+            label.className = 'sheet-filter-label';
+            label.textContent = 'Filter by show:';
+
+            const select = document.createElement('select');
+            select.className = 'sheet-filter-select';
+
+            // temporary loading option
+            const loadingOpt = document.createElement('option');
+            loadingOpt.textContent = 'Loading shows…';
+            loadingOpt.value = '';
+            select.appendChild(loadingOpt);
+
+            filterContainer.appendChild(label);
+            filterContainer.appendChild(select);
+
+            // Fetch distinct shows from server for this tab
+            (async () => {
+                try {
+                    const form = new FormData();
+                    form.append('action', 'fetch_sheet_shows');
+                    form.append('tab', tabKey);
+
+                    const resp = await fetch('staff-dashboard.php', {
+                        method: 'POST',
+                        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+                        body: form
+                    });
+                    const json = await resp.json();
+                    let options = [];
+                    if (json.status === 'success' && Array.isArray(json.shows)) {
+                        options = ['All Shows', ...json.shows];
+                    } else {
+                        options = showFilterOptions;
+                    }
+
+                    // populate select
+                    select.innerHTML = '';
+                    options.forEach(optionValue => {
+                        const option = document.createElement('option');
+                        option.value = optionValue;
+                        option.textContent = optionValue;
+                        if ((currentShowFilters[tabKey] || 'All Shows') === optionValue) {
+                            option.selected = true;
+                        }
+                        select.appendChild(option);
+                    });
+
+                    select.addEventListener('change', () => {
+                        currentShowFilters[tabKey] = select.value;
+                        fetchAndRenderSheetStats(tabKey);
+                        refreshSheetView(false, tabKey);
+                    });
+                } catch (e) {
+                    // fallback: populate from server-provided static list if fetch fails
+                    select.innerHTML = '';
+                    (showFilterOptions || ['All Shows']).forEach(optionValue => {
+                        const option = document.createElement('option');
+                        option.value = optionValue;
+                        option.textContent = optionValue;
+                        if ((currentShowFilters[tabKey] || 'All Shows') === optionValue) {
+                            option.selected = true;
+                        }
+                        select.appendChild(option);
+                    });
+                    select.addEventListener('change', () => {
+                        currentShowFilters[tabKey] = select.value;
+                        fetchAndRenderSheetStats(tabKey);
+                        refreshSheetView(false, tabKey);
+                    });
+                }
+            })();
+        }
+
+        function showNotification(message, type = 'success') {
+            const notification = document.getElementById('uiNotification');
+            notification.textContent = message;
+            notification.className = 'ui-notification visible ' + type;
+            setTimeout(() => {
+                notification.classList.remove('visible');
+            }, 3000);
+        }
+
+        function logout() {
+            if (confirm('Are you sure you want to logout?')) {
+                window.location.href = 'logout.php';
+            }
+        }
+
+        // Fetch sheet stats (background color based) and render compact mini cards
+        async function fetchAndRenderSheetStats(tabKey) {
+            const statsContainer = document.getElementById(`${tabKey}-stats`);
+            if (!statsContainer) return;
+            statsContainer.innerHTML = '';
+
+            if (!sheetTabsWithStats.includes(tabKey)) {
+                // Nothing to show for other tabs
+                return;
+            }
+
+            // Show loading placeholder
+            statsContainer.innerHTML = '<div style="padding:8px;color:#666;font-size:13px;">Loading stats…</div>';
+
+            try {
+                const form = new FormData();
+                form.append('action', 'fetch_sheet_stats');
+                form.append('tab', tabKey);
+                const showFilter = currentShowFilters[tabKey] || 'All Shows';
+                if (showFilter && showFilter !== 'All Shows') {
+                    form.append('show_filter', showFilter);
+                }
+
+                const resp = await fetch('staff-dashboard.php', {
+                    method: 'POST',
+                    headers: { 'X-Requested-With': 'XMLHttpRequest' },
+                    body: form
+                });
+                const json = await resp.json();
+
+                if (json.status !== 'success') {
+                    statsContainer.innerHTML = `<div style="padding:8px;color:#b91c1c;font-size:13px;">${json.message || 'Unable to load stats'}</div>`;
+                    return;
+                }
+
+                const d = json.data;
+                const totalStat = document.createElement('div');
+                totalStat.className = 'sheet-header-stat-card total';
+                totalStat.innerHTML = `<span class="label">Total Leads:</span><span class="value">${d.total}</span>`;
+
+                const meetingsStat = document.createElement('div');
+                meetingsStat.className = 'sheet-header-stat-card meetings';
+                meetingsStat.innerHTML = `<span class="label">Meeting Booked:</span><span class="value">${d.meetings}</span>`;
+
+                const happyStat = document.createElement('div');
+                happyStat.className = 'sheet-header-stat-card happy';
+                happyStat.innerHTML = `<span class="label">Happy to Proceed:</span><span class="value">${d.happy}</span>`;
+
+                const confirmedStat = document.createElement('div');
+                confirmedStat.className = 'sheet-header-stat-card confirmed';
+                confirmedStat.innerHTML = `<span class="label">Confirmed:</span><span class="value">${d.confirmed}</span>`;
+
+                statsContainer.innerHTML = '';
+                statsContainer.appendChild(totalStat);
+                statsContainer.appendChild(meetingsStat);
+                statsContainer.appendChild(happyStat);
+                statsContainer.appendChild(confirmedStat);
+
+            } catch (e) {
+                console.error(e);
+                statsContainer.innerHTML = '<div style="padding:8px;color:#b91c1c;font-size:13px;">Error loading stats</div>';
+            }
+        }
+
+        // ==================== INITIALIZATION ====================
+        document.addEventListener('DOMContentLoaded', () => {
+            initializeSheetContainers();
+            initSidebar();
+            initializeGoogleIdentityClient();
+            showHomeView();
+            
+            // Update live clock
+            function updateClock() {
+                const now = new Date();
+                const time = now.toLocaleTimeString();
+                const clockEl = document.getElementById('liveClock');
+                if (clockEl) {
+                    clockEl.textContent = '🕐 ' + time;
+                }
+            }
+            updateClock();
+            setInterval(updateClock, 1000);
+        });
+    </script>
+</body>
+</html>
